@@ -24,6 +24,34 @@
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
+// A register marked ASYNC_REG (on the cell, or on the wire it drives) is part of a
+// clock domain crossing synchronizer. Like Vivado, never absorb such registers into
+// a shift register LUT: an SRL has far worse metastability resolution than a
+// flip-flop, and the synchronizer stages must stay separate registers.
+static bool async_reg_value(const RTLIL::AttrObject *obj)
+{
+	auto it = obj->attributes.find(ID(ASYNC_REG));
+	if (it == obj->attributes.end())
+		return false;
+	if (it->second.flags & RTLIL::CONST_FLAG_STRING) {
+		std::string v = it->second.decode_string();
+		return v == "TRUE" || v == "true" || v == "True" || v == "1";
+	}
+	return it->second.as_bool();
+}
+
+static bool is_async_reg(const RTLIL::Cell *cell)
+{
+	if (async_reg_value(cell))
+		return true;
+	if (!cell->hasPort(ID::Q))
+		return false;
+	for (auto bit : cell->getPort(ID::Q))
+		if (bit.wire && async_reg_value(bit.wire))
+			return true;
+	return false;
+}
+
 #include "techlibs/xilinx/xilinx_srl_pm.h"
 
 void run_fixed(xilinx_srl_pm &pm)
@@ -241,14 +269,32 @@ struct XilinxSrlPass : public Pass {
 			log_cmd_error("'-fixed' and/or '-variable' must be specified.\n");
 
 		for (auto module : design->selected_modules()) {
-			auto pm = xilinx_srl_pm(module, module->selected_cells());
-			pm.ud_fixed.minlen = minlen;
-			pm.ud_variable.minlen = minlen;
+			// Keep synchronizer registers out of the patterns for the duration of the
+			// pass (the patterns already skip cells marked keep; matchers evaluate their
+			// selects on construction, so mark them first).
+			std::vector<RTLIL::Cell*> async_regs;
+			for (auto cell : module->selected_cells())
+				if (!cell->get_bool_attribute(ID::keep) && is_async_reg(cell)) {
+					cell->set_bool_attribute(ID::keep);
+					async_regs.push_back(cell);
+				}
+			if (!async_regs.empty())
+				log("Not packing %d ASYNC_REG register(s) in module %s into shift registers.\n",
+				    GetSize(async_regs), log_id(module));
 
-			if (fixed)
-				pm.run_fixed(run_fixed);
-			if (variable)
-				pm.run_variable(run_variable);
+			{
+				auto pm = xilinx_srl_pm(module, module->selected_cells());
+				pm.ud_fixed.minlen = minlen;
+				pm.ud_variable.minlen = minlen;
+
+				if (fixed)
+					pm.run_fixed(run_fixed);
+				if (variable)
+					pm.run_variable(run_variable);
+			}
+
+			for (auto cell : async_regs)
+				cell->attributes.erase(ID::keep);
 		}
 	}
 } XilinxSrlPass;

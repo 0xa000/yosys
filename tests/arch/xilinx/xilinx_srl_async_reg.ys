@@ -1,0 +1,12 @@
+read_verilog xilinx_srl_async_reg.v
+hierarchy -top xilinx_srl_async_reg_test
+prep
+techmap
+xilinx_srl -fixed -minlen 3
+opt
+
+# The plain chain becomes a shift register; the ASYNC_REG synchronizer stays
+# three separate flip-flops.
+select -assert-count 1 t:$__XILINX_SHREG_
+select -assert-count 3 t:$_DFF_P_
+select -assert-count 3 t:$_DFF_P_ w:sync %ci %i
